@@ -96,7 +96,7 @@ _TIMER_EVENT_TYPES: EsphomeEnumMapper[VoiceAssistantTimerEventType, TimerEventTy
     )
 )
 
-_ANNOUNCEMENT_TIMEOUT_SEC = 5 * 60  # 5 minutes
+_ANNOUNCEMENT_TIMEOUT_SEC = 60  # device must confirm the announcement ended
 _CONFIG_TIMEOUT_SEC = 5
 # Longest gap between two audio chunks before we tell the satellite to stop.
 # This is a per-chunk timeout, not a budget for the whole run: a device that

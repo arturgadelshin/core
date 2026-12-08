@@ -50,11 +50,30 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 SAMPLE_WIDTH = 2
 BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH
-FIRST_AUDIO_TIMEOUT = 12.0
+# The satellite may need up to ~14s to start streaming after the announce
+# trigger (slow media pipeline), so the first-audio wait must be longer.
+FIRST_AUDIO_TIMEOUT = 20.0
 LIVE_QUEUE_SIZE = 100
 ANNOUNCE_TIMEOUT = 12.0
 RETRIGGER_LIMIT = 8
 STALE_AUDIO_TIMEOUT = 3.0
+# Raised pipeline window for listen/record sessions: with the stock 4-5s
+# before-command timeout, live listening consisted of 5s windows with 3-6s
+# dead gaps between them and speech was lost in the gaps.
+LISTEN_BEFORE_COMMAND_TIMEOUT = 30.0
+# Delay before restarting the conversation after a pipeline run ends, and the
+# minimum spacing between restarts so a flapping device cannot storm HA.
+RETRIGGER_DELAY = 0.4
+RETRIGGER_COOLDOWN = 2.0
+# How long to wait for fresh audio after a restart before retrying.
+RETRIGGER_AUDIO_TIMEOUT = 15.0
+# The device keeps streaming after the pipeline run ends (we drop RUN_END);
+# wait for its audio to actually stop before triggering a new conversation.
+RETRIGGER_QUIESCE = 1.0
+RETRIGGER_QUIESCE_CAP = 35.0
+# Hard cap for a single conversation trigger so the retry loop always
+# progresses even when the device is offline and a service call hangs.
+TRIGGER_TIMEOUT = ANNOUNCE_TIMEOUT + 5.0
 REAL_FEED_WINDOW = 0.6
 REAL_QUEUE_CAP = 60
 
@@ -171,6 +190,9 @@ class SatSession:
     _real_queue: asyncio.Queue | None = None
     _orig_send_event = None
     _monitor_task: asyncio.Task | None = None
+    _retrigger_task: asyncio.Task | None = None
+    _orig_before_command_timeout: float | None = None
+    _orig_pipeline_finished: Callable[[], None] | None = None
 
     @property
     def client(self):
@@ -292,13 +314,30 @@ class SatSession:
         if client is None or entity is None:
             _LOGGER.warning("Satellite %s is not ready", self.entity_id)
             return False
+        if getattr(client, "api_version", None) is None:
+            _LOGGER.warning("Satellite %s is not connected", self.entity_id)
+            return False
         self.first_audio.clear()
         self._last_audio_at = 0.0
+        # Widen the VAD window while the session is active; the original value
+        # is restored in _uninstall.
+        self._orig_before_command_timeout = getattr(
+            entity, "_before_command_timeout_seconds", None
+        )
+        entity._before_command_timeout_seconds = LISTEN_BEFORE_COMMAND_TIMEOUT
+        # Pipeline runs end on their own (VAD timeout, abort, device stop).
+        # Hook the completion callback to restart immediately instead of
+        # waiting for the stale-audio watchdog.
+        self._orig_pipeline_finished = entity.handle_pipeline_finished
+        entity.handle_pipeline_finished = self._wrap_handle_pipeline_finished(
+            self._orig_pipeline_finished
+        )
         self._real_queue = entity._audio_queue
         entity._audio_queue = _TeeQueue(self._real_queue, self)
         self._orig_send_event = client.send_voice_assistant_event
         client.send_voice_assistant_event = self._wrap_send_event(self._orig_send_event)
         self._installed = True
+        entity.async_write_ha_state()
         self._monitor_task = self.manager.hass.async_create_background_task(
             self._monitor(), f"satellite_audio_monitor_{self.entity_id}"
         )
@@ -320,6 +359,102 @@ class SatSession:
 
         return wrapped_send_event
 
+    def _wrap_handle_pipeline_finished(self, orig_finished: Callable[[], None]):
+        session = self
+
+        def wrapped_pipeline_finished() -> None:
+            try:
+                orig_finished()
+            except Exception:
+                _LOGGER.exception(
+                    "handle_pipeline_finished failed for %s", session.entity_id
+                )
+            session._on_pipeline_finished()
+
+        return wrapped_pipeline_finished
+
+    def _on_pipeline_finished(self) -> None:
+        """Restart the conversation right away when a pipeline run ends."""
+        if not self._installed or not (self.listening or self.recording):
+            return
+        now = time.monotonic()
+        if now - self._last_retrigger_at < RETRIGGER_COOLDOWN:
+            return
+        if self._retrigger_task is not None and not self._retrigger_task.done():
+            return
+        self._retrigger_task = self.manager.hass.async_create_background_task(
+            self._retrigger_after_finish(),
+            f"satellite_audio_retrigger_{self.entity_id}",
+        )
+
+    async def _retrigger_after_finish(self) -> None:
+        """Restart the conversation and keep retrying until audio flows."""
+        try:
+            await asyncio.sleep(RETRIGGER_DELAY)
+            while self._installed and (self.listening or self.recording):
+                await self._wait_audio_quiesce()
+                if not await self._retrigger_conversation():
+                    return
+                try:
+                    await asyncio.wait_for(
+                        self.first_audio.wait(), timeout=RETRIGGER_AUDIO_TIMEOUT
+                    )
+                    return  # audio is flowing again
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "No audio from %s after restart, retrying", self.entity_id
+                    )
+        except asyncio.CancelledError:
+            pass
+
+    async def _wait_audio_quiesce(self) -> None:
+        """Wait until the device has actually stopped streaming.
+
+        We drop RUN_END, so the device keeps sending audio after the pipeline
+        run ends; triggering a new conversation while it is still streaming
+        gets lost on the busy device.
+        """
+        waited = 0.0
+        while (
+            self._installed
+            and (self.listening or self.recording)
+            and self._last_audio_at > 0
+            and waited < RETRIGGER_QUIESCE_CAP
+        ):
+            now = time.monotonic()
+            if now - self._last_audio_at < RETRIGGER_QUIESCE:
+                await asyncio.sleep(0.5)
+                waited += 0.5
+            else:
+                break
+
+    async def _retrigger_conversation(self) -> bool:
+        """Start a new conversation run; return False when churn limit is hit."""
+        self._retrigger_count += 1
+        self._last_retrigger_at = time.monotonic()
+        self.first_audio.clear()
+        self._last_audio_at = 0.0
+        if self._retrigger_count > RETRIGGER_LIMIT:
+            _LOGGER.error(
+                "Audio stream for %s keeps stalling, stopping listen/record",
+                self.entity_id,
+            )
+            self.manager.hass.async_create_task(self._abort_after_churn())
+            return False
+        _LOGGER.warning(
+            "Restarting conversation for %s (attempt %d)",
+            self.entity_id,
+            self._retrigger_count,
+        )
+        try:
+            async with asyncio.timeout(TRIGGER_TIMEOUT):
+                await self._start_conversation()
+        except TimeoutError:
+            _LOGGER.warning(
+                "Conversation trigger timed out for %s", self.entity_id
+            )
+        return True
+
     async def _uninstall(self) -> None:
         if not self._installed:
             return
@@ -328,6 +463,10 @@ class SatSession:
         self._monitor_task = None
         if monitor_task is not None:
             monitor_task.cancel()
+        retrigger_task = self._retrigger_task
+        self._retrigger_task = None
+        if retrigger_task is not None and not retrigger_task.done():
+            retrigger_task.cancel()
         entity = self._satellite_entity()
         if entity is not None:
             if self._real_queue is not None:
@@ -336,6 +475,18 @@ class SatSession:
                 if isinstance(tee, _TeeQueue):
                     tee.detach()
                 self._real_queue = None
+            if self._orig_pipeline_finished is not None:
+                entity.handle_pipeline_finished = self._orig_pipeline_finished
+                self._orig_pipeline_finished = None
+            if self._orig_before_command_timeout is not None:
+                entity._before_command_timeout_seconds = (
+                    self._orig_before_command_timeout
+                )
+                self._orig_before_command_timeout = None
+            try:
+                entity.async_write_ha_state()
+            except Exception:
+                _LOGGER.debug("Could not write state for %s", self.entity_id)
         client = self.client
         if client is not None:
             if self._orig_send_event is not None:
@@ -349,6 +500,7 @@ class SatSession:
                 _LOGGER.debug("Failed to send run end for %s", self.entity_id)
 
     async def _monitor(self) -> None:
+        """Fallback watchdog for mid-stream stalls the end hook misses."""
         try:
             while self._installed and (self.listening or self.recording):
                 await asyncio.sleep(2.0)
@@ -357,25 +509,15 @@ class SatSession:
                 now = time.monotonic()
                 if self._last_audio_at <= 0:
                     continue
-                if now - self._last_retrigger_at > 30.0:
-                    self._retrigger_count = 0
+                if self._retrigger_task is not None and not self._retrigger_task.done():
+                    continue
                 if now - self._last_audio_at > STALE_AUDIO_TIMEOUT:
-                    self._retrigger_count += 1
-                    self._last_retrigger_at = now
-                    if self._retrigger_count > RETRIGGER_LIMIT:
-                        _LOGGER.error(
-                            "Audio stream for %s keeps stalling, stopping listen/record",
-                            self.entity_id,
-                        )
-                        self.manager.hass.async_create_task(self._abort_after_churn())
-                        return
                     _LOGGER.info(
-                        "Stale audio for %s, restarting conversation (attempt %d)",
+                        "Stale audio for %s, restarting conversation",
                         self.entity_id,
-                        self._retrigger_count,
                     )
-                    self._last_audio_at = 0.0
-                    await self._start_conversation()
+                    if not await self._retrigger_conversation():
+                        return
         except asyncio.CancelledError:
             pass
 
@@ -388,6 +530,8 @@ class SatSession:
 
     def _on_audio(self, data: bytes) -> None:
         self.first_audio.set()
+        # Fresh audio means the previous restart succeeded.
+        self._retrigger_count = 0
         self._last_audio_at = time.monotonic()
         if self.writer is not None:
             self.writer.write(data)
@@ -401,11 +545,63 @@ class SatSession:
                 except (asyncio.QueueEmpty, asyncio.QueueFull):
                     pass
 
+    def _device_node_name(self) -> str | None:
+        entry = self.manager.hass.config_entries.async_get_entry(self.esphome_entry_id)
+        if entry is None:
+            return None
+        runtime_data = getattr(entry, "runtime_data", None)
+        device_info = getattr(runtime_data, "device_info", None)
+        name = getattr(device_info, "name", None)
+        return name or entry.title
+
+    async def _try_device_start(self, hass: HomeAssistant) -> bool:
+        """Start the conversation via a firmware-provided action, if any.
+
+        ESPHome config:
+          api:
+            actions:
+              - action: start_voice_assistant
+                then:
+                  - voice_assistant.start:
+
+        This avoids the slow announcement round trip (media fetch + playback)
+        that the satellite needs to open the mic stream otherwise.
+        """
+        node = self._device_node_name()
+        if node is None:
+            return False
+        service_name = f"{node.replace('-', '_')}_start_voice_assistant"
+        if not hass.services.has_service("esphome", service_name):
+            return False
+        try:
+            async with asyncio.timeout(5.0):
+                await hass.services.async_call(
+                    "esphome", service_name, {}, blocking=True
+                )
+        except TimeoutError:
+            _LOGGER.debug(
+                "Device start action timed out for %s, falling back to announce",
+                self.entity_id,
+            )
+            return False
+        except Exception:
+            _LOGGER.debug(
+                "Device start action failed for %s, falling back to announce",
+                self.entity_id,
+            )
+            return False
+        _LOGGER.debug("Started conversation on %s via firmware action", self.entity_id)
+        return True
+
     async def _start_conversation(self) -> None:
         client = self.client
         if client is None:
             return
         hass = self.manager.hass
+
+        if await self._try_device_start(hass):
+            return
+
         from datetime import timedelta
 
         from homeassistant.components.http.auth import async_sign_path
