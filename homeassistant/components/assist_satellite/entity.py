@@ -41,6 +41,12 @@ from .errors import AssistSatelliteError, SatelliteBusyError
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long a new announcement waits for an in-flight announcement to finish
+# before raising SatelliteBusyError. Previously it failed immediately, so a
+# device that never confirmed the end of an announcement blocked every other
+# announcement for the full device response timeout.
+ANNOUNCE_BUSY_WAIT_SEC = 30.0
+
 
 class AssistSatelliteState(StrEnum):
     """Valid states of an Assist satellite entity."""
@@ -159,6 +165,7 @@ class AssistSatelliteEntity(RestoreEntity):
     _auto_gain_dbfs: int = 0
     _volume_multiplier: float = 1.0
     _trigger_timeout_seconds: float = 5.0
+    _preroll_seconds: float = 0.0
     _has_db_settings: bool = False
     __assist_satellite_state = AssistSatelliteState.IDLE
 
@@ -193,6 +200,7 @@ class AssistSatelliteEntity(RestoreEntity):
             "auto_gain_dbfs": self._auto_gain_dbfs,
             "volume_multiplier": self._volume_multiplier,
             "trigger_timeout_seconds": self._trigger_timeout_seconds,
+            "preroll_seconds": self._preroll_seconds,
         }
 
     async def async_added_to_hass(self) -> None:
@@ -230,6 +238,7 @@ class AssistSatelliteEntity(RestoreEntity):
             self._auto_gain_dbfs = int(settings.get("auto_gain_dbfs", defaults["auto_gain_dbfs"]))
             self._volume_multiplier = float(settings.get("volume_multiplier", defaults.get("volume_multiplier", 1.0)))
             self._trigger_timeout_seconds = float(settings.get("trigger_timeout_seconds", defaults.get("trigger_timeout_seconds", 5.0)))
+            self._preroll_seconds = float(settings.get("preroll_seconds", defaults.get("preroll_seconds", 0.0)))
             _LOGGER.debug("Loaded settings from DB for %s: vad_mode=%s", self.entity_id, self._vad_mode)
         else:
             self._speech_threshold = float(defaults["speech_threshold"])
@@ -243,6 +252,7 @@ class AssistSatelliteEntity(RestoreEntity):
             self._auto_gain_dbfs = int(defaults["auto_gain_dbfs"])
             self._volume_multiplier = float(defaults.get("volume_multiplier", 1.0))
             self._trigger_timeout_seconds = float(defaults.get("trigger_timeout_seconds", 5.0))
+            self._preroll_seconds = float(defaults.get("preroll_seconds", 0.0))
 
     @property
     def tts_options(self) -> dict[str, Any] | None:
@@ -311,7 +321,16 @@ class AssistSatelliteEntity(RestoreEntity):
         )
 
         if self._is_announcing:
-            raise SatelliteBusyError
+            _LOGGER.info(
+                "%s is busy announcing; waiting up to %.0fs for it to finish",
+                self.entity_id,
+                ANNOUNCE_BUSY_WAIT_SEC,
+            )
+            deadline = time.monotonic() + ANNOUNCE_BUSY_WAIT_SEC
+            while self._is_announcing and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            if self._is_announcing:
+                raise SatelliteBusyError
 
         self._is_announcing = True
         self._set_state(AssistSatelliteState.RESPONDING)
@@ -779,6 +798,7 @@ class AssistSatelliteEntity(RestoreEntity):
             auto_gain_dbfs=self._auto_gain_dbfs,
             volume_multiplier=self._volume_multiplier,
             trigger_timeout_seconds=trigger_timeout,
+            preroll_seconds=self._preroll_seconds,
             enable_trigger_check=not is_ask_question,
         )
 
@@ -800,6 +820,7 @@ class AssistSatelliteEntity(RestoreEntity):
                     "auto_gain_dbfs": self._auto_gain_dbfs,
                     "volume_multiplier": self._volume_multiplier,
                     "trigger_timeout_seconds": self._trigger_timeout_seconds,
+                    "preroll_seconds": self._preroll_seconds,
                 }
                 await self.hass.async_add_executor_job(
                     store.set_all, self.entity_id, snapshot
@@ -873,6 +894,17 @@ class AssistSatelliteEntity(RestoreEntity):
         """Set trigger timeout seconds."""
         self._trigger_timeout_seconds = float(max(1.0, min(30.0, value)))
         await self._save_param("trigger_timeout_seconds", self._trigger_timeout_seconds)
+        self.async_write_ha_state()
+
+    async def async_set_preroll_seconds(self, value: float) -> None:
+        """Set preroll seconds the device prepends before each voice command.
+
+        VAD skips this many seconds of each run's audio (the wake word inside
+        the preroll must not be treated as command speech); STT receives the
+        full stream. 0.0 = no preroll, stock VAD behavior.
+        """
+        self._preroll_seconds = float(max(0.0, min(10.0, value)))
+        await self._save_param("preroll_seconds", self._preroll_seconds)
         self.async_write_ha_state()
 
     async def _resolve_announcement_media_id(

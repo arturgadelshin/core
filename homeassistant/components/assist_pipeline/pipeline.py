@@ -576,6 +576,15 @@ class AudioSettings:
     trigger_timeout_seconds: float = 5.0
     """Maximum seconds after speech start to listen for command before forced recognition."""
 
+    preroll_seconds: float = 0.0
+    """Seconds of preroll audio the satellite prepends to each run's stream.
+
+    VAD skips this many seconds so the wake word inside the preroll is not
+    treated as command speech; STT still receives the full audio (the wake
+    word stays in the transcript). 0 = no preroll (stock behavior). Reported
+    per satellite by the device via assist_satellite.set_preroll_seconds.
+    """
+
     enable_trigger_check: bool = True
     """If True, check recognized text against conversation triggers. False for ask_question."""
 
@@ -1231,6 +1240,18 @@ class PipelineRun:
         _wall_start = time.monotonic()
         _wall_limit = self.audio_settings.vad_timeout_seconds
         _no_audio_logged = False
+        # Пропуск пре-ролла для VAD: поток рана начинается с preroll_seconds
+        # секунд аудио ДО wake-слова, в котором записано само wake-слово.
+        # Величину сообщает устройство (сервис assist_satellite.set_preroll_seconds,
+        # значение хранится в vad_settings.db; 0.0 = преролла нет, сток-поведение).
+        # Если отдать пре-ролл VoiceCommandSegmenter, речь в нём немедленно
+        # переводит VAD в состояние "в команде", и пауза после активации
+        # (пользователь собирается с мыслями) трактуется как тишина ВНУТРИ
+        # команды — ран закрывается по silence_seconds. Первые секунды
+        # пропускаются только для VAD: в STT аудио уходит целиком (wake-слово
+        # в транскрипте остаётся), а пауза после активации живёт в окне
+        # before_command_timeout.
+        _vad_skip_left = self.audio_settings.preroll_seconds
         async for chunk in audio_stream:
             self._capture_chunk(chunk.audio)
             _chunk_count += 1
@@ -1252,6 +1273,12 @@ class PipelineRun:
 
             if stt_vad is not None:
                 chunk_seconds = (len(chunk.audio) // sample_width) / sample_rate
+                if _vad_skip_left > 0.0:
+                    # Аудио пре-ролла: VAD не смотрит (см. комментарий выше),
+                    # но STT получает чанк целиком.
+                    _vad_skip_left -= chunk_seconds
+                    yield chunk.audio
+                    continue
                 if not stt_vad.process(chunk_seconds, chunk.speech_probability):
                     _vad_reason = "silence_finish"
                     if stt_vad.timed_out:

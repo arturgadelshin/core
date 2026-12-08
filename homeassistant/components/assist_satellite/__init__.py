@@ -246,6 +246,56 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         ),
         supports_response=SupportsResponse.ONLY,
     )
+
+    async def handle_set_preroll_seconds(call: ServiceCall) -> None:
+        """Set satellite preroll seconds (ESPHome devices call this via the native API).
+
+        The device reports how many seconds of preroll audio (recorded before
+        the wake word) it prepends to each run's audio stream. VAD skips this
+        many seconds so the wake word itself is not treated as command speech;
+        STT still receives the full audio. 0 = no preroll (stock behavior).
+        """
+        satellite_entity_id: str = call.data[ATTR_ENTITY_ID]
+        value = float(call.data["value"])
+        satellite_entity: AssistSatelliteEntity | None = component.get_entity(
+            satellite_entity_id
+        )
+        if satellite_entity is not None:
+            await satellite_entity.async_set_preroll_seconds(value)
+            _LOGGER.info(
+                "%s: preroll_seconds=%.1fs (VAD skips this much per run)",
+                satellite_entity_id,
+                value,
+            )
+            return
+
+        # Entity is not loaded yet: persist to the store so it loads the
+        # value once it is added.
+        from .vad_settings_db import async_get_store
+
+        store = await async_get_store(hass)
+        await hass.async_add_executor_job(
+            store.set_param, satellite_entity_id, "preroll_seconds", value
+        )
+        _LOGGER.info(
+            "%s: preroll_seconds=%.1fs saved (entity not loaded yet)",
+            satellite_entity_id,
+            value,
+        )
+
+    hass.services.async_register(
+        domain=DOMAIN,
+        service="set_preroll_seconds",
+        service_func=handle_set_preroll_seconds,
+        schema=vol.All(
+            {
+                vol.Required(ATTR_ENTITY_ID): cv.entity_domain(DOMAIN),
+                vol.Required("value"): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.0, max=10.0)
+                ),
+            },
+        ),
+    )
     hass.data[CONNECTION_TEST_DATA] = {}
     async_register_websocket_api(hass)
     hass.http.register_view(ConnectionTestView())

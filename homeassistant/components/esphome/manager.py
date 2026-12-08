@@ -276,9 +276,14 @@ class ESPHomeManager:
                     **service_data,
                 },
             )
+        # Преролл (форк): устройство всегда может сообщить величину своего
+        # пре-ролла — сервис assist_satellite.set_preroll_seconds безопасен
+        # (per-device число 0..10 с, зажатое валидатором схемы) и нужен,
+        # чтобы HA корректно пропускал пре-ролл для VAD даже на устройствах,
+        # для которых service calls не разрешены в options flow.
         elif self.entry.options.get(
             CONF_ALLOW_SERVICE_CALLS, DEFAULT_ALLOW_SERVICE_CALLS
-        ):
+        ) or (domain, service_name) == ("assist_satellite", "set_preroll_seconds"):
             call_id = service.call_id
             if call_id and service.wants_response:
                 # Service call with response expected

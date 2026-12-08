@@ -116,6 +116,7 @@ class PipelineTraceLogger:
             f"  audio: silence={a.silence_seconds}s cmd={a.command_seconds}s "
             f"bc_to={a.before_command_timeout_seconds}s "
             f"trig_to={a.trigger_timeout_seconds}s "
+            f"preroll={a.preroll_seconds}s "
             f"vad_to={a.vad_timeout_seconds}s\n"
             f"         sp_thr={a.speech_threshold} bc_thr={a.before_command_speech_threshold} "
             f"ns={a.noise_suppression_level} ag={a.auto_gain_dbfs} "

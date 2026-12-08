@@ -30,6 +30,7 @@ HARDCODED_DEFAULTS = {
     "auto_gain_dbfs": 0,
     "volume_multiplier": 1.0,
     "trigger_timeout_seconds": 5.0,
+    "preroll_seconds": 0.0,
 }
 
 PARAM_NAMES = set(HARDCODED_DEFAULTS.keys())
@@ -73,6 +74,10 @@ class VadSettingsStore:
                 pass
             try:
                 conn.execute("ALTER TABLE satellite_settings ADD COLUMN trigger_timeout_seconds REAL DEFAULT 5.0")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute("ALTER TABLE satellite_settings ADD COLUMN preroll_seconds REAL DEFAULT 0.0")
             except sqlite3.OperationalError:
                 pass
         _LOGGER.info("VAD settings DB initialized: %s", self._db_path)
