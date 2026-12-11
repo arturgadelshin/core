@@ -2273,7 +2273,23 @@ class PipelineInput:
                     current_stage.value if current_stage else "aborted"
                 ),
             )
-            await self.run.end()
+            # Run end() to completion even if this task is cancelled: a
+            # satellite may answer the ERROR event with a stop request
+            # (task.cancel()) while end() is awaiting in the event loop
+            # (debug recording). Without this, RUN_END is lost and the
+            # satellite entity stays "listening". The cancellation is
+            # delivered only after end() has finished, so a consumer that
+            # cancels and awaits the pipeline task (assist_satellite
+            # ask_question) cannot receive a stale RUN_END from this run.
+            end_task = asyncio.ensure_future(self.run.end())
+            try:
+                await asyncio.shield(end_task)
+            except asyncio.CancelledError:
+                try:
+                    await end_task
+                except Exception:  # noqa: BLE001 - keep the cancellation
+                    pass
+                raise
 
     async def validate(self) -> None:
         """Validate pipeline input against start stage."""
