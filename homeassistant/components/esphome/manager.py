@@ -33,6 +33,7 @@ import voluptuous as vol
 from homeassistant.components import bluetooth, tag, zeroconf
 from homeassistant.const import (
     ATTR_DEVICE_ID,
+    ATTR_ENTITY_ID,
     CONF_MODE,
     EVENT_HOMEASSISTANT_CLOSE,
     EVENT_LOGGING_CHANGED,
@@ -252,6 +253,36 @@ class ESPHomeManager:
                     ex,
                 )
                 return
+
+        # Преролл (форк): entity_id спутника в HA выдаётся при добавлении
+        # устройства и не следует за именем платы в yaml, поэтому устройство
+        # вызывает assist_satellite.set_preroll_seconds без entity_id —
+        # подставляем спутника этой записи ESPHome. Прошивки, которые
+        # присылают entity_id сами, работают как раньше.
+        if (
+            domain,
+            service_name,
+        ) == ("assist_satellite", "set_preroll_seconds") and ATTR_ENTITY_ID not in (
+            service_data or {}
+        ):
+            satellite_entity_ids = [
+                entity_entry.entity_id
+                for entity_entry in er.async_entries_for_config_entry(
+                    er.async_get(hass), self.entry.entry_id
+                )
+                if entity_entry.domain == "assist_satellite"
+            ]
+            if not satellite_entity_ids:
+                _LOGGER.warning(
+                    "%s: set_preroll_seconds without entity_id, but this device "
+                    "has no assist_satellite entity; call dropped",
+                    self.host,
+                )
+                return
+            service_data = {
+                **(service_data or {}),
+                ATTR_ENTITY_ID: satellite_entity_ids[0],
+            }
 
         if service.is_event:
             device_id = self.device_id
